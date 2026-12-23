@@ -154,6 +154,23 @@ async fn suite(url: &str) {
     assert!(p3 < p4 && p4 < p5 && p5 < p6 && p6 < p7, "positions grow: {p3} {p4} {p5} {p6} {p7}");
     assert_eq!(ns(&read(ours(), from_start).await), [1, 2, 3, 4, 5, 6, 7], "refused appends left nothing");
     assert_eq!(store.head().await.expect("head"), Some(p7), "head is the last position");
+
+    // On a new server, the positions of these go from one digit to two.
+    store.append((8..=20).map(|n| event(c, &[], n)).collect(), None).await.expect("append");
+    assert_eq!(ns(&read(ours(), from_start).await), (1..=20).collect::<Vec<_>>(), "in the order of the positions");
+    if kind.reads_backwards {
+        let newest = read(ours(), backwards(None, Some(15))).await;
+        assert_eq!(ns(&newest), (6..=20).rev().collect::<Vec<_>>(), "backwards, in the order of the positions");
+    }
+
+    // Tags are any text, whatever the store's query language makes of it.
+    for (n, special) in (21..).zip(["\"", "\\", "\\u0007", "\n\r\t", "\u{7}", "\u{8}\u{c}", "ä 😀"]) {
+        let tag = format!("Run{run}:{special}:x");
+        store.append(vec![event(c, &[&tag], n)], None).await.expect("append");
+        let query = || vec![item(&[], &[&tag])];
+        assert_eq!(ns(&read(Some(query()), from_start).await), [u64::from(n)], "by the tag {tag:?}");
+        refused(store.append(gamma(99), condition(query(), None)).await, "a match by a special tag");
+    }
 }
 
 #[tokio::test]
