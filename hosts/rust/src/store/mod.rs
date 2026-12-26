@@ -3,6 +3,9 @@
 //!
 //!   memory://              in this process, gone when it ends – to try
 //!                          a model out, never for real data
+//!   http://[token@]host:port[/path]
+//!                          any store behind the DCB HTTP API
+//!   https://…              the same over TLS
 //!   umadb://host:port      UmaDB (gRPC)            feature `umadb`
 //!   umadb+tls://host:port  UmaDB over TLS
 //!   tephra://host:port     Tephra (TCP protocol)   feature `tephra`
@@ -87,12 +90,12 @@ macro_rules! adapter {
     };
 }
 
-#[cfg(any(feature = "axonserver", feature = "eventsourcingdb"))]
 mod address;
 #[cfg(feature = "axonserver")]
 mod axonserver;
 #[cfg(feature = "eventsourcingdb")]
 mod eventsourcingdb;
+mod http;
 mod memory;
 #[cfg(feature = "postgres")]
 mod postgres;
@@ -104,10 +107,11 @@ mod umadb;
 #[cfg(test)]
 mod conformance;
 
-/// The stores this build connects to: the built-in one first, then the
+/// The stores this build connects to: the built-in ones first, then the
 /// DCB stores alphabetically.
 static KINDS: &[Kind] = &[
     memory::KIND,
+    http::KIND,
     #[cfg(feature = "axonserver")]
     axonserver::KIND,
     #[cfg(feature = "eventsourcingdb")]
@@ -164,6 +168,10 @@ trait Adapter: Send + Sync {
     /// Atomically; the position of the last event appended.
     fn append(&self, events: Vec<Event>, condition: Option<AppendCondition>) -> Answer<'_, u64, AppendError>;
     fn health(&self) -> Answer<'_, ()>;
+    /// For an adapter whose `Kind` alone cannot tell.
+    fn reads_backwards(&self) -> bool {
+        true
+    }
 }
 
 /// Where a read starts, which way it goes and how much it returns. The
@@ -237,7 +245,7 @@ impl EventStore {
 
     /// Why this store cannot read with `options`; none when it can.
     pub fn unsupported(&self, options: &ReadOptions) -> Option<String> {
-        (options.backwards && !self.kind.reads_backwards).then(|| format!("{} reads forwards only.", self.kind.title))
+        (options.backwards && !(self.kind.reads_backwards && self.adapter.reads_backwards())).then(|| format!("{} reads forwards only.", self.kind.title))
     }
 
     /// The events matching `query` – every event when there is none.

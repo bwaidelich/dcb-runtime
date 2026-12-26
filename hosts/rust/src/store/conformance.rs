@@ -8,6 +8,7 @@
 //!
 //!   DCB_TEST_AXONSERVER=axonserver://localhost:8124
 //!   DCB_TEST_EVENTSOURCINGDB=eventsourcingdb://secret@localhost:3000
+//!   DCB_TEST_HTTP=http://localhost:8080
 //!   DCB_TEST_POSTGRES=postgres://postgres:secret@localhost:5432/postgres
 //!   DCB_TEST_TEPHRA=tephra://localhost:9000
 //!   DCB_TEST_UMADB=umadb://localhost:50051
@@ -123,7 +124,7 @@ async fn suite(url: &str) {
     assert_eq!(ns(&read(ours(), forwards(start, Some(2))).await), [1, 2], "limit");
 
     let backwards = |after: Option<u64>, limit: Option<u64>| ReadOptions { after, limit, backwards: true };
-    if kind.reads_backwards {
+    if store.unsupported(&backwards(None, None)).is_none() {
         assert_eq!(ns(&read(ours(), backwards(None, None)).await), [3, 2, 1], "backwards, newest first");
         assert_eq!(ns(&read(ours(), backwards(Some(p3), None)).await), [2, 1], "backwards, before is exclusive");
         assert_eq!(ns(&read(ours(), backwards(None, Some(1))).await), [3], "backwards, limit");
@@ -166,7 +167,7 @@ async fn suite(url: &str) {
     // On a new server, the positions of these go from one digit to two.
     store.append((9..=20).map(|n| event(c, &[], n)).collect(), None).await.expect("append");
     assert_eq!(ns(&read(ours(), from_start).await), (1..=20).collect::<Vec<_>>(), "in the order of the positions");
-    if kind.reads_backwards {
+    if store.unsupported(&backwards(None, None)).is_none() {
         let newest = read(ours(), backwards(None, Some(15))).await;
         assert_eq!(ns(&newest), (6..=20).rev().collect::<Vec<_>>(), "backwards, in the order of the positions");
     }
@@ -215,6 +216,20 @@ macro_rules! against {
 }
 
 against!(axonserver, "axonserver", "DCB_TEST_AXONSERVER");
+/// The suite against each of the DCB HTTP APIs at `$DCB_TEST_HTTP`, separated by commas.
+#[tokio::test]
+async fn http() {
+    match std::env::var("DCB_TEST_HTTP") {
+        Ok(urls) => {
+            for url in urls.split(',') {
+                eprintln!("{url}");
+                suite(url).await;
+            }
+        }
+        Err(_) => eprintln!("skipped: DCB_TEST_HTTP names no store"),
+    }
+}
+
 against!(postgres, "postgres", "DCB_TEST_POSTGRES");
 against!(tephra, "tephra", "DCB_TEST_TEPHRA");
 against!(umadb, "umadb", "DCB_TEST_UMADB");
