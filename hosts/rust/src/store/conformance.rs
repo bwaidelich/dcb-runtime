@@ -154,11 +154,50 @@ async fn suite(url: &str) {
     assert!(p3 < p4 && p4 < p5 && p5 < p6 && p6 < p7, "positions grow: {p3} {p4} {p5} {p6} {p7}");
     assert_eq!(ns(&read(ours(), from_start).await), [1, 2, 3, 4, 5, 6, 7], "refused appends left nothing");
     assert_eq!(store.head().await.expect("head"), Some(p7), "head is the last position");
+
+    // `after` holds for every item, wherever it is in the query.
+    let either = |first: QueryItem, second: QueryItem| condition(vec![first, second], Some(p4));
+    let delta = || item(&[format!("Delta{run}").as_str()], &[]);
+    refused(store.append(gamma(99), either(item(&[c], &[]), delta())).await, "the first item matches after `after`");
+    refused(store.append(gamma(99), either(delta(), item(&[c], &[]))).await, "the last item matches after `after`");
+    let p8 = appended(store.append(gamma(8), either(item(&[a], &[]), item(&[], &[two]))).await, "matches only before `after`");
+    assert!(p8 > p7, "positions grow: {p8} after {p7}");
+
+    // On a new server, the positions of these go from one digit to two.
+    store.append((9..=20).map(|n| event(c, &[], n)).collect(), None).await.expect("append");
+    assert_eq!(ns(&read(ours(), from_start).await), (1..=20).collect::<Vec<_>>(), "in the order of the positions");
+    if kind.reads_backwards {
+        let newest = read(ours(), backwards(None, Some(15))).await;
+        assert_eq!(ns(&newest), (6..=20).rev().collect::<Vec<_>>(), "backwards, in the order of the positions");
+    }
+
+    // Tags are any text, whatever the store's query language makes of it.
+    for (n, special) in (21..).zip(["\"", "\\", "\\u0007", "\n\r\t", "\u{7}", "\u{8}\u{c}", "ä 😀"]) {
+        let tag = format!("Run{run}:{special}:x");
+        store.append(vec![event(c, &[&tag], n)], None).await.expect("append");
+        let query = || vec![item(&[], &[&tag])];
+        assert_eq!(ns(&read(Some(query()), from_start).await), [u64::from(n)], "by the tag {tag:?}");
+        refused(store.append(gamma(99), condition(query(), None)).await, "a match by a special tag");
+    }
 }
 
 #[tokio::test]
 async fn memory() {
     suite("memory://").await;
+}
+
+/// The suite against EventSourcingDB, twice: with the subject and type
+/// prefix it has by default, and with others.
+#[cfg(feature = "eventsourcingdb")]
+#[tokio::test]
+async fn eventsourcingdb() {
+    match std::env::var("DCB_TEST_EVENTSOURCINGDB") {
+        Ok(url) => {
+            suite(&url).await;
+            suite(&format!("{url}/conformance?type-prefix=com.example.conformance")).await;
+        }
+        Err(_) => eprintln!("skipped: DCB_TEST_EVENTSOURCINGDB names no store"),
+    }
 }
 
 /// The suite against the store at `$var`, when there is one.
@@ -176,7 +215,6 @@ macro_rules! against {
 }
 
 against!(axonserver, "axonserver", "DCB_TEST_AXONSERVER");
-against!(eventsourcingdb, "eventsourcingdb", "DCB_TEST_EVENTSOURCINGDB");
 against!(postgres, "postgres", "DCB_TEST_POSTGRES");
 against!(tephra, "tephra", "DCB_TEST_TEPHRA");
 against!(umadb, "umadb", "DCB_TEST_UMADB");
