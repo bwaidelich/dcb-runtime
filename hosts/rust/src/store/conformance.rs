@@ -155,8 +155,16 @@ async fn suite(url: &str) {
     assert_eq!(ns(&read(ours(), from_start).await), [1, 2, 3, 4, 5, 6, 7], "refused appends left nothing");
     assert_eq!(store.head().await.expect("head"), Some(p7), "head is the last position");
 
+    // `after` holds for every item, wherever it is in the query.
+    let either = |first: QueryItem, second: QueryItem| condition(vec![first, second], Some(p4));
+    let delta = || item(&[format!("Delta{run}").as_str()], &[]);
+    refused(store.append(gamma(99), either(item(&[c], &[]), delta())).await, "the first item matches after `after`");
+    refused(store.append(gamma(99), either(delta(), item(&[c], &[]))).await, "the last item matches after `after`");
+    let p8 = appended(store.append(gamma(8), either(item(&[a], &[]), item(&[], &[two]))).await, "matches only before `after`");
+    assert!(p8 > p7, "positions grow: {p8} after {p7}");
+
     // On a new server, the positions of these go from one digit to two.
-    store.append((8..=20).map(|n| event(c, &[], n)).collect(), None).await.expect("append");
+    store.append((9..=20).map(|n| event(c, &[], n)).collect(), None).await.expect("append");
     assert_eq!(ns(&read(ours(), from_start).await), (1..=20).collect::<Vec<_>>(), "in the order of the positions");
     if kind.reads_backwards {
         let newest = read(ours(), backwards(None, Some(15))).await;
@@ -178,6 +186,20 @@ async fn memory() {
     suite("memory://").await;
 }
 
+/// The suite against EventSourcingDB, twice: with the subject and type
+/// prefix it has by default, and with others.
+#[cfg(feature = "eventsourcingdb")]
+#[tokio::test]
+async fn eventsourcingdb() {
+    match std::env::var("DCB_TEST_EVENTSOURCINGDB") {
+        Ok(url) => {
+            suite(&url).await;
+            suite(&format!("{url}/conformance?type-prefix=com.example.conformance")).await;
+        }
+        Err(_) => eprintln!("skipped: DCB_TEST_EVENTSOURCINGDB names no store"),
+    }
+}
+
 /// The suite against the store at `$var`, when there is one.
 macro_rules! against {
     ($store:ident, $feature:literal, $var:literal) => {
@@ -193,7 +215,6 @@ macro_rules! against {
 }
 
 against!(axonserver, "axonserver", "DCB_TEST_AXONSERVER");
-against!(eventsourcingdb, "eventsourcingdb", "DCB_TEST_EVENTSOURCINGDB");
 against!(postgres, "postgres", "DCB_TEST_POSTGRES");
 against!(tephra, "tephra", "DCB_TEST_TEPHRA");
 against!(umadb, "umadb", "DCB_TEST_UMADB");
