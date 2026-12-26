@@ -49,9 +49,22 @@ struct EventSourcingDb {
     prefix: String,
 }
 
-/// A string as an EventQL literal: EventQL reads JSON's escapes.
+/// A string as an EventQL literal. EventQL knows only these escapes, not
+/// JSON's `\u0007`, and takes every other character as it is.
 fn literal(s: &str) -> String {
-    Value::from(s).to_string()
+    let mut literal = String::from('"');
+    for c in s.chars() {
+        match c {
+            '"' => literal.push_str("\\\""),
+            '\\' => literal.push_str("\\\\"),
+            '\n' => literal.push_str("\\n"),
+            '\r' => literal.push_str("\\r"),
+            '\t' => literal.push_str("\\t"),
+            c => literal.push(c),
+        }
+    }
+    literal.push('"');
+    literal
 }
 
 impl EventSourcingDb {
@@ -149,9 +162,10 @@ impl EventSourcingDb {
             Some(after) => format!("(e.id AS INT) >= {after} AND "),
             None => String::new(),
         };
+        // Ids are strings: without the cast, 10 would come before 9.
         let order = if options.backwards { " DESC" } else { "" };
         let top = options.limit.map(|limit| format!(" TOP {limit}")).unwrap_or_default();
-        let eventql = format!("FROM e IN events WHERE {after}{} ORDER BY e.id{order}{top} PROJECT INTO e", self.matching(query));
+        let eventql = format!("FROM e IN events WHERE {after}{} ORDER BY e.id AS INT{order}{top} PROJECT INTO e", self.matching(query));
         let response = self.post("run-eventql-query", json!({"query": eventql})).await?;
         if !response.status().is_success() {
             return Err(Self::failure(response).await);
