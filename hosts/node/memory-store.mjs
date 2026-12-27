@@ -2,6 +2,10 @@
 // import for the Node host – what the conformance suite runs against.
 // `onRead` lets a test append between a decision's read and its append,
 // the way a concurrent writer would.
+//
+// Positions are `p1`, `p2` … `p10`: strings, as the DCB HTTP API has
+// them, that neither count nor sort – so a component that did either
+// would fail here.
 
 let events = [];
 let hooks = {};
@@ -22,8 +26,10 @@ export function reset(seed = [], { onRead, failing: fail = null } = {}) {
 }
 
 export function push(event) {
-  events.push({ position: BigInt(events.length + 1), event });
+  events.push({ position: `p${events.length + 1}`, event });
 }
+
+const numbered = (position) => Number(position.slice(1));
 
 export function all() {
   return events;
@@ -47,7 +53,7 @@ export function append(newEvents, condition) {
   calls.append++;
   if (failing === 'append') throw { tag: 'other', val: 'unavailable' };
   if (condition && events.some(({ position, event }) =>
-    (condition.after === undefined || position > condition.after) && matches(condition.failIfEventsMatch, event))) {
+    (condition.after === undefined || numbered(position) > numbered(condition.after)) && matches(condition.failIfEventsMatch, event))) {
     throw { tag: 'integrity' };
   }
   for (const event of newEvents) push(event);

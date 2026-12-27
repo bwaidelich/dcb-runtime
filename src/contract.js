@@ -75,7 +75,7 @@ function projectionOperation(model, projectionName, body) {
                 properties: {
                   value: { anyOf: [value, { type: 'null' }] },
                   position: {
-                    anyOf: [{ type: 'integer', minimum: 1 }, { type: 'null' }],
+                    anyOf: [{ type: 'string' }, { type: 'null' }],
                     description: 'The position of the last event folded; null when it folded none.',
                   },
                 },
@@ -121,7 +121,7 @@ function buildContract(model, { withProjections = false } = {}) {
                 events: published.length
                   ? { type: 'array', items: { oneOf: published.map((n) => componentRef(eventComponent(n))) } }
                   : { type: 'array', maxItems: 0 },
-                position: { anyOf: [{ type: 'integer', minimum: 0 }, { type: 'null' }] },
+                position: { anyOf: [{ type: 'string' }, { type: 'null' }] },
               },
               required: ['events', 'position'],
             },

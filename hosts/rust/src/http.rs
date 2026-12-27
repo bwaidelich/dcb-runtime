@@ -11,11 +11,6 @@
 //! documented here too (`COMMAND_FAILURES`, `PROJECTION_FAILURES`), with
 //! the problem details they carry.
 //!
-//! `POST /read` (`--with-read`) reads the events matching a DCB query, a
-//! page at a time: `after` a position, at most `limit` of them, oldest
-//! or – `backwards` – newest first. A full page names the position to go
-//! on `after` as `next`. 501 when the store cannot read that way.
-//!
 //! `GET /projections/{Projection}` (`--with-projections`) folds a
 //! projection, read by its tags and arguments as query parameters – a
 //! scalar as it is, a composite as JSON – each checked against the
@@ -48,8 +43,7 @@ use serde_json::{Value, json};
 use tracing::Instrument;
 
 use crate::component::{Event, Outcome, Pool, ProjectionOutcome};
-use crate::component::dcb::runtime::types::QueryItem;
-use crate::store::{EventStore, ReadOptions, ms};
+use crate::store::{EventStore, ms};
 
 /// What a command may fail with besides a rejection, as the contract
 /// documents it – each status `outcome_response` and `command` answer
@@ -76,16 +70,10 @@ const PROJECTION_FAILURES: &[(StatusCode, &str)] = &[
 /// A lost race, after the pool decided again (`component.rs`).
 const CONFLICT: &str = "Every attempt lost the race to a concurrent append; the request may be retried.";
 
-/// A page of `/read`, when the request names no `limit`.
-const DEFAULT_LIMIT: u64 = 100;
-const MAX_LIMIT: u64 = 1000;
-
 pub struct Api {
     pool: Pool,
     contract: String,
     validators: HashMap<String, jsonschema::Validator>,
-    /// The validator of `/read`'s query; none when reads are not served.
-    read: Option<jsonschema::Validator>,
     /// Each projection's parameters; none when projections are not served.
     projections: Option<HashMap<String, Vec<Parameter>>>,
 }
@@ -132,21 +120,13 @@ impl Api {
     /// `$ref` into the contract's components, so each is compiled with
     /// those components beside it.
     ///
-    /// With `read`, the contract describes `/read` as well; with
-    /// `projections`, each projection, one validator per parameter.
-    pub async fn new(pool: Pool, read: bool, projections: bool) -> wasmtime::Result<Self> {
-        let mut contract = pool.contract(projections).await?;
-        let mut document: Value = serde_json::from_str(&contract)?;
+    /// With `projections`, the contract describes each projection as
+    /// well, one validator per parameter.
+    pub async fn new(pool: Pool, projections: bool) -> wasmtime::Result<Self> {
+        let mut document: Value = serde_json::from_str(&pool.contract(projections).await?)?;
         add_failures(&mut document);
         document["paths"]["/health"] = health_operation();
-        contract = document.to_string();
-        let read = if read {
-            document["paths"]["/read"] = read_operation();
-            contract = document.to_string();
-            Some(jsonschema::draft202012::new(&read_query_schema()).map_err(|e| wasmtime::format_err!("the read query's schema: {e}"))?)
-        } else {
-            None
-        };
+        let contract = document.to_string();
         let compile = |mut schema: Value, of: &str| {
             schema["components"] = document["components"].clone();
             jsonschema::draft202012::new(&schema).map_err(|e| wasmtime::format_err!("the contract's schema for {of}: {e}"))
@@ -170,7 +150,7 @@ impl Api {
             }
         }
         let projections = projections.then_some(parameters);
-        Ok(Self { pool, contract, validators, read, projections })
+        Ok(Self { pool, contract, validators, projections })
     }
 
     pub fn store(&self) -> &EventStore {
@@ -348,34 +328,9 @@ fn add_failures(document: &mut Value) {
     });
 }
 
-/// The query `/read` takes, in the DCB specification's shape. An item
-/// leaves out what it does not constrain, so none is empty.
-fn read_query_schema() -> Value {
-    let strings = json!({ "type": "array", "minItems": 1, "items": { "type": "string" } });
-    json!({
-        "type": "object",
-        "description": "A DCB query. Without items – or without a body – it matches every event.",
-        "properties": {
-            "items": {
-                "type": "array",
-                "minItems": 1,
-                "description": "An event matches the query when it matches any item.",
-                "items": {
-                    "type": "object",
-                    "description": "Matches an event of one of `types` (any, when left out) carrying every one of `tags`.",
-                    "properties": { "types": strings, "tags": strings },
-                    "minProperties": 1,
-                    "additionalProperties": false,
-                },
-            },
-        },
-        "additionalProperties": false,
-    })
-}
-
 /// `/health` in the contract.
 fn health_operation() -> Value {
-    let kind = json!({ "type": "string", "enum": EventStore::kinds(), "description": "Which event store this is." });
+    let name = json!({ "type": "string", "description": "What the event store calls itself." });
     json!({
         "get": {
             "operationId": "health",
@@ -394,14 +349,14 @@ fn health_operation() -> Value {
                                     "store": {
                                         "type": "object",
                                         "properties": {
-                                            "kind": kind,
+                                            "name": name,
                                             "head": {
-                                                "anyOf": [{ "type": "integer", "minimum": 1 }, { "type": "null" }],
-                                                "description": "The last position in the store – not a count of events: positions may have gaps. Null when the store is empty.",
+                                                "anyOf": [{ "type": "string" }, { "type": "null" }],
+                                                "description": "The last position in the store, as the store spells it. Null when the store is empty.",
                                             },
                                             "durationMs": { "type": "integer", "minimum": 0, "description": "How long asking the store took, in milliseconds." },
                                         },
-                                        "required": ["kind", "head", "durationMs"],
+                                        "required": ["name", "head", "durationMs"],
                                     },
                                 },
                                 "required": ["status", "store"],
@@ -419,7 +374,7 @@ fn health_operation() -> Value {
                                     {
                                         "type": "object",
                                         "properties": {
-                                            "store": { "type": "object", "properties": { "kind": kind }, "required": ["kind"] },
+                                            "store": { "type": "object", "properties": { "name": name }, "required": ["name"] },
                                         },
                                         "required": ["store"],
                                     },
@@ -433,174 +388,19 @@ fn health_operation() -> Value {
     })
 }
 
-/// `/read` in the contract. Events are not typed by the model here: a
-/// page holds whichever the store has.
-fn read_operation() -> Value {
-    let problem = |description: &str| {
-        json!({
-            "description": description,
-            "content": { "application/problem+json": { "schema": { "$ref": "#/components/schemas/ProblemDetails" } } },
-        })
-    };
-    json!({
-        "post": {
-            "operationId": "read",
-            "tags": ["events"],
-            "summary": "Read events",
-            "description": "The events matching a DCB query, a page at a time: pass a page's `next` as `after` for the following one.",
-            "parameters": [
-                {
-                    "name": "after",
-                    "in": "query",
-                    "description": "Exclusive: forwards, the events after this position; backwards, those before it.",
-                    "schema": { "type": "integer", "minimum": 0 },
-                },
-                {
-                    "name": "limit",
-                    "in": "query",
-                    "description": "The most events a page holds.",
-                    "schema": { "type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "default": DEFAULT_LIMIT },
-                },
-                {
-                    "name": "backwards",
-                    "in": "query",
-                    "description": "Newest first.",
-                    "schema": { "type": "boolean", "default": false },
-                },
-            ],
-            "requestBody": { "required": false, "content": { "application/json": { "schema": read_query_schema() } } },
-            "responses": {
-                "200": {
-                    "description": "A page of events; `next` is the position to read on `after`, null on the last page.",
-                    "content": {
-                        "application/json": {
-                            "schema": {
-                                "type": "object",
-                                "properties": {
-                                    "events": {
-                                        "type": "array",
-                                        "items": {
-                                            "type": "object",
-                                            "properties": {
-                                                "position": { "type": "integer", "minimum": 1 },
-                                                "type": { "type": "string" },
-                                                "data": {},
-                                                "tags": { "type": "array", "items": { "type": "string" } },
-                                            },
-                                            "required": ["position", "type", "data", "tags"],
-                                        },
-                                    },
-                                    "next": { "anyOf": [{ "type": "integer", "minimum": 1 }, { "type": "null" }] },
-                                },
-                                "required": ["events", "next"],
-                            },
-                        },
-                    },
-                },
-                "400": problem("The query or a parameter is invalid."),
-                "501": problem("The event store cannot read this way."),
-                "503": problem("The event store failed."),
-            },
-        },
-    })
-}
-
-fn read_options(params: &HashMap<String, String>) -> Result<ReadOptions, String> {
-    if let Some(name) = params.keys().find(|name| !["after", "limit", "backwards"].contains(&name.as_str())) {
-        return Err(format!("There is no parameter \"{name}\"; use after, limit or backwards."));
-    }
-    let after = match params.get("after") {
-        None => None,
-        Some(value) => Some(value.parse().map_err(|_| format!("after is a position, not \"{value}\"."))?),
-    };
-    let limit = match params.get("limit") {
-        None => DEFAULT_LIMIT,
-        Some(value) => match value.parse() {
-            Ok(limit) if (1..=MAX_LIMIT).contains(&limit) => limit,
-            _ => return Err(format!("limit is from 1 to {MAX_LIMIT}, not \"{value}\".")),
-        },
-    };
-    let backwards = match params.get("backwards").map(String::as_str) {
-        None | Some("false") => false,
-        Some("true") => true,
-        Some(value) => return Err(format!("backwards is true or false, not \"{value}\".")),
-    };
-    Ok(ReadOptions { after, limit: Some(limit), backwards })
-}
-
-/// A 400's title, detail and errors.
-type Invalid = (&'static str, String, Option<Vec<String>>);
-
-/// The query's items; none for every event.
-fn read_query(validator: &jsonschema::Validator, body: &[u8]) -> Result<Option<Vec<QueryItem>>, Invalid> {
-    if body.iter().all(u8::is_ascii_whitespace) {
-        return Ok(None);
-    }
-    let query: Value = serde_json::from_slice(body)
-        .map_err(|e| ("Invalid request", format!("The body is no JSON: {e}"), None))?;
-    let errors = validation_errors(validator, &query);
-    if !errors.is_empty() {
-        return Err(("Invalid query", "The body is no DCB query.".into(), Some(errors)));
-    }
-    let strings = |value: &Value| -> Vec<String> {
-        value.as_array().into_iter().flatten().filter_map(|s| s.as_str().map(str::to_string)).collect()
-    };
-    Ok(query["items"].as_array().map(|items| {
-        items.iter().map(|item| QueryItem { types: strings(&item["types"]), tags: strings(&item["tags"]) }).collect()
-    }))
-}
-
-async fn read(State(api): State<Arc<Api>>, Query(params): Query<HashMap<String, String>>, body: Bytes) -> Response {
-    let Some(validator) = &api.read else {
-        return problem(StatusCode::NOT_FOUND, "Not found", "Reads are not served.", None);
-    };
-    let options = match read_options(&params) {
-        Ok(options) => options,
-        Err(message) => return problem(StatusCode::BAD_REQUEST, "Invalid parameters", message, None),
-    };
-    let query = match read_query(validator, &body) {
-        Ok(query) => query,
-        Err((title, detail, errors)) => return problem(StatusCode::BAD_REQUEST, title, detail, errors),
-    };
-    let store = api.pool.store();
-    if let Some(reason) = store.unsupported(&options) {
-        return problem(StatusCode::NOT_IMPLEMENTED, "Not supported by the event store", reason, None);
-    }
-    match store.read(query, options).await {
-        Ok(events) => {
-            // A full page may be the last; the next then comes back empty.
-            let next = (Some(events.len() as u64) == options.limit).then(|| events.last().map(|e| e.position)).flatten();
-            let events: Vec<Value> = events
-                .into_iter()
-                .map(|sequenced| {
-                    let mut event = event_json(sequenced.event);
-                    event["position"] = json!(sequenced.position);
-                    event
-                })
-                .collect();
-            (StatusCode::OK, Json(json!({ "events": events, "next": next }))).into_response()
-        }
-        Err(message) => problem(StatusCode::SERVICE_UNAVAILABLE, "Event store failed", message, None),
-    }
-}
-
 async fn openapi(State(api): State<Arc<Api>>) -> Response {
     ([(header::CONTENT_TYPE, "application/json")], api.contract.clone()).into_response()
 }
 
-/// The store's health, then its head: a store that cannot name its last
-/// position cannot decide a command either.
+/// Asked for its head: a store that cannot name its last position cannot
+/// decide a command either, and a gateway asks the store behind it.
 async fn health(State(api): State<Arc<Api>>) -> Response {
     let store = api.pool.store();
     let started = Instant::now();
-    let head = match store.health().await {
-        Ok(()) => store.head().await,
-        Err(reason) => Err(reason),
-    };
-    match head {
+    match store.head().await {
         Ok(head) => {
             let duration = started.elapsed().as_millis() as u64;
-            let store = json!({ "kind": store.kind(), "head": head, "durationMs": duration });
+            let store = json!({ "name": store.name(), "head": head, "durationMs": duration });
             (StatusCode::OK, Json(json!({ "status": "ok", "store": store }))).into_response()
         }
         Err(reason) => {
@@ -608,7 +408,7 @@ async fn health(State(api): State<Arc<Api>>) -> Response {
                 "title": "Event store unavailable",
                 "status": StatusCode::SERVICE_UNAVAILABLE.as_u16(),
                 "detail": reason,
-                "store": { "kind": store.kind() },
+                "store": { "name": store.name() },
             });
             (StatusCode::SERVICE_UNAVAILABLE, [(header::CONTENT_TYPE, "application/problem+json")], body.to_string()).into_response()
         }
@@ -712,16 +512,12 @@ async fn serve_logged(request: Request, next: Next) -> Response {
     Response::from_parts(parts, Body::from(bytes))
 }
 
-/// `/read` when `api` serves reads, `/projections/…` when it serves
-/// projections; `/docs` with `docs`.
+/// `/projections/…` when `api` serves projections; `/docs` with `docs`.
 pub fn router(api: Arc<Api>, docs: bool) -> Router {
     let mut router = Router::new()
         .route("/commands/{command}", post(command))
         .route("/openapi.json", get(openapi))
         .route("/health", get(health));
-    if api.read.is_some() {
-        router = router.route("/read", post(read));
-    }
     if api.projections.is_some() {
         router = router.route("/projections/{projection}", get(projection));
     }

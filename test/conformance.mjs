@@ -55,7 +55,6 @@ const storedEvent = (model, type, data) => ({
 });
 
 const canonical = (value) => JSON.parse(JSON.stringify(value, (key, v) => {
-  if (typeof v === 'bigint') return Number(v);
   if (v && typeof v === 'object' && !Array.isArray(v)) {
     return Object.fromEntries(Object.keys(v).sort().map((k) => [k, v[k]]));
   }
@@ -138,7 +137,7 @@ const project = (projection, params) => decider.project(projection, JSON.stringi
 function projectedBody(outcome) {
   return {
     value: JSON.parse(outcome.val.value),
-    position: outcome.val.position === undefined ? null : Number(outcome.val.position),
+    position: outcome.val.position ?? null,
   };
 }
 
@@ -147,7 +146,7 @@ function responseBody(outcome) {
   if (outcome.tag === 'rejected') return { rejection: outcome.val.rejection };
   return {
     events: outcome.val.events.map((e) => ({ type: e.eventType, data: JSON.parse(e.data), tags: e.tags })),
-    position: outcome.val.position === undefined ? null : Number(outcome.val.position),
+    position: outcome.val.position ?? null,
   };
 }
 
@@ -230,7 +229,7 @@ for (const { name, envelope } of envelopes()) {
     ]);
     const outcome = project('CourseCapacity', { courseId: 'c1' });
     eq(outcome.tag, 'projected', 'projected');
-    eq(projectedBody(outcome), { value: 12, position: 3 }, 'value and position');
+    eq(projectedBody(outcome), { value: 12, position: 'p3' }, 'value and position');
     eq({ ...store.calls }, { head: 0, read: 1, append: 0 }, 'calls');
   });
 
@@ -307,10 +306,10 @@ for (const { name, envelope } of envelopes()) {
   const envelope = envelopes().find((e) => e.name === 'content-decisions-derived.dcb.json').envelope;
   const model = oracleModel(envelope);
 
-  check('a derived projection takes head and folds nothing after it', () => {
+  check('a derived projection asks for all it folds in one read, as of one position', () => {
     decider.init(JSON.stringify(envelope));
-    // While the current text is read, the document is published: the
-    // published text, read next, would be newer than the current one.
+    // Once the store answered, the document is published: a second read,
+    // for the published text, would be newer than the current one.
     store.reset([
       storedEvent(model, 'DocumentAdded', { id: 'd1' }),
       storedEvent(model, 'TextUpdated', { docId: 'd1', text: 'a' }),
@@ -319,8 +318,8 @@ for (const { name, envelope } of envelopes()) {
     });
     const outcome = project('DocumentHasPendingChanges', { documentId: 'd1' });
     eq(outcome.tag, 'projected', 'projected');
-    eq(projectedBody(outcome), { value: true, position: 2 }, 'as of head');
-    eq(store.calls.head, 1, 'head taken');
+    eq(projectedBody(outcome), { value: true, position: 'p2' }, 'as of the one read');
+    eq({ ...store.calls }, { head: 0, read: 1, append: 0 }, 'calls');
   });
 }
 

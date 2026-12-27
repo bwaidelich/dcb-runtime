@@ -8,18 +8,15 @@
 // either – the playground's `handleCommand` and `projectFromStore`
 // (evaluate.js) do both, against a store port in the DCB
 // specification's shapes. This is the adapter between that port and
-// the WIT's `store` import: positions as BigInt on this side and as
-// numbers on that, payloads as JSON text here and values there,
-// `eventType` for `type`, and jco's error payloads unwrapped.
+// the WIT's `store` import: payloads as JSON text here and values there,
+// `eventType` for `type`, and jco's error payloads unwrapped. Positions
+// pass through as they are, strings only the store can read.
 //
 // One attempt per call: a lost race is `conflict`, and deciding again –
 // when, how often, after how long – is the host's.
-//
-// Positions cross as numbers, exact up to 2^53 – far past any store
-// this serves.
 // ============================================================
 
-import { head, read, append } from 'dcb:runtime/store@0.2.0';
+import { head, read, append } from 'dcb:runtime/store@0.3.0';
 
 let loaded = null;
 // The contract, without and with projections.
@@ -38,21 +35,17 @@ const unwrapped = (call) => {
   }
 };
 
-const position = (value) => (value === undefined || value === null ? undefined : Number(value));
-const wirePosition = (value) => (value === undefined ? undefined : BigInt(value));
-
 const toWire = ({ type, data, tags }) => ({ eventType: type, data: JSON.stringify(data), tags });
 
 const store = {
-  head: () => position(unwrapped(() => head())),
+  head: () => unwrapped(() => head()),
   read: (query) => unwrapped(() => read(query)).map((sequenced) => ({
-    position: position(sequenced.position),
+    position: sequenced.position,
     event: { type: sequenced.event.eventType, data: JSON.parse(sequenced.event.data), tags: sequenced.event.tags },
   })),
   append(events, condition) {
-    const wire = condition && { failIfEventsMatch: condition.failIfEventsMatch, after: wirePosition(condition.after) };
     try {
-      return { position: position(append(events.map(toWire), wire)) };
+      return { position: append(events.map(toWire), condition) };
     } catch (error) {
       const payload = payloadOf(error);
       if (payload && payload.tag === 'integrity') return { integrity: true };
@@ -114,7 +107,7 @@ export const decider = {
     const outcome = handleCommand(loaded, store, command, args);
     switch (outcome.outcome) {
       case 'published':
-        return { tag: 'published', val: { events: outcome.events.map(toWire), position: wirePosition(outcome.position) } };
+        return { tag: 'published', val: { events: outcome.events.map(toWire), position: outcome.position } };
       case 'rejected': {
         const { rejection, index } = outcome.failedRule;
         // Every rule carries a message (dcb-model.schema.json `Rule`); one
@@ -149,7 +142,7 @@ export const decider = {
     if (outcome.outcome === 'store') return { tag: 'store', val: outcome.message };
     if (outcome.outcome !== 'projected') return { tag: 'evaluation', val: outcome.message };
     if (!isJson(outcome.value)) return { tag: 'evaluation', val: `Projection "${projection}" holds a value that is no JSON.` };
-    return { tag: 'projected', val: { value: JSON.stringify(outcome.value), position: wirePosition(outcome.position) } };
+    return { tag: 'projected', val: { value: JSON.stringify(outcome.value), position: outcome.position } };
   },
 
   contract(withProjections) {

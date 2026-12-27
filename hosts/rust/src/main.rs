@@ -1,6 +1,6 @@
-//! A host for the DCB Runtime component over a DCB event store – UmaDB,
-//! Tephra, PostgreSQL, Axon Server, EventSourcingDB or one in memory
-//! (`store.rs`).
+//! A host for the DCB Runtime component over a DCB event store – any that
+//! offers the DCB HTTP API, itself or through a gateway, or one in memory
+//! (`store/`).
 //!
 //!     dcb-runtime-host serve <model.dcb.json>                      an HTTP API for the model's commands
 //!     dcb-runtime-host run <model.dcb.json> <command> <args-json>  decide one command, print the outcome
@@ -31,12 +31,13 @@ struct Cli {
 
 #[derive(Args)]
 struct Common {
-    /// The event store: umadb://host:port (or umadb+tls://) for UmaDB, tephra://host:port for Tephra,
-    /// postgres://user:pw@host:port/db for PostgreSQL, axonserver://host:port[/context] (or
-    /// axonserver+tls://) for Axon Server, eventsourcingdb://token@host:port (or eventsourcingdb+tls://)
-    /// for EventSourcingDB, memory:// for one in this process, gone when it ends.
-    #[arg(long, env = "DCB_STORE", default_value = "umadb://localhost:50051")]
+    /// The event store: the base URL (http:// or https://) of a DCB HTTP API – the store's own, or a gateway's
+    /// in front of it – or memory:// for one in this process, gone when it ends.
+    #[arg(long, env = "DCB_STORE")]
     store: String,
+    /// The bearer token the store's API asks for. Prefer the variable: other users of the machine can see options.
+    #[arg(long, env = "DCB_STORE_TOKEN", hide_env_values = true)]
+    store_token: Option<String>,
     /// How long a call to the store may take before it counts as failed.
     #[arg(long, env = "DCB_STORE_TIMEOUT", default_value = "10s", value_parser = parse_duration)]
     store_timeout: std::time::Duration,
@@ -58,8 +59,8 @@ enum LogFormat {
     Json,
 }
 
-/// A bare level is this host's: its libraries – wasmtime, the store
-/// clients – log their warnings only. Text is coloured on a terminal
+/// A bare level is this host's: its libraries – wasmtime, the HTTP
+/// client – log their warnings only. Text is coloured on a terminal
 /// only, and never with `NO_COLOR` set.
 fn init_log(log: &str, format: LogFormat) -> Result<()> {
     use std::io::IsTerminal;
@@ -110,9 +111,6 @@ enum Command {
         /// Serve Swagger UI at /docs.
         #[arg(long, env = "DCB_WITH_DOCS")]
         with_docs: bool,
-        /// Serve POST /read: the events matching a DCB query, a page at a time.
-        #[arg(long, env = "DCB_WITH_READ")]
-        with_read: bool,
         /// Serve GET /projections/{Projection}: a projection's value, read by its tags and arguments.
         #[arg(long, env = "DCB_WITH_PROJECTIONS")]
         with_projections: bool,
@@ -199,21 +197,21 @@ async fn fetch(source: &str) -> Result<String> {
 }
 
 async fn pool(model: String, common: &Common, size: usize) -> Result<Pool> {
-    let store = EventStore::connect(&common.store, common.store_timeout).await?;
+    let store = EventStore::connect(&common.store, common.store_token.as_deref(), common.store_timeout).await?;
     Pool::new(common.wasm.as_deref(), model, store, size).await
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     match Cli::parse().command {
-        Command::Serve { model, common, listen, instances, with_docs, with_read, with_projections } => {
+        Command::Serve { model, common, listen, instances, with_docs, with_projections } => {
             init_log(&common.log, common.log_format)?;
             let size = instances.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
             let (model, name) = load_model(&model).await?;
-            let api = Arc::new(http::Api::new(pool(model, &common, size).await?, with_read, with_projections).await?);
+            let api = Arc::new(http::Api::new(pool(model, &common, size).await?, with_projections).await?);
             let listener = tokio::net::TcpListener::bind(&listen).await?;
             tracing::info!("serving {name} on http://{listen}{}", if with_docs { " (docs at /docs)" } else { "" });
-            if api.store().kind() == "memory" {
+            if api.store().in_memory() {
                 tracing::warn!("the events are kept in memory – gone when the host stops");
             }
             if !listener.local_addr()?.ip().is_loopback() {
