@@ -1,41 +1,20 @@
-//! The event stores the host can connect the component's `store` import
-//! to, picked by the store URL's scheme:
+//! The event store behind the component's `store` import: any that
+//! offers the DCB HTTP API (https://github.com/dcb-events/dcb-http-api),
+//! itself or through a gateway in front of it – or one in this process,
+//! to try a model out.
 //!
-//!   memory://              in this process, gone when it ends – to try
-//!                          a model out, never for real data
-//!   umadb://host:port      UmaDB (gRPC)            feature `umadb`
-//!   umadb+tls://host:port  UmaDB over TLS
-//!   tephra://host:port     Tephra (TCP protocol)   feature `tephra`
-//!   postgres://user:pw@host:port/db
-//!                          PostgreSQL              feature `postgres`
-//!                          (also postgresql://)
-//!   axonserver://[token@]host:port[/context]
-//!                          Axon Server (gRPC)      feature `axonserver`
-//!   axonserver+tls://…     Axon Server over TLS
-//!   eventsourcingdb://token@host:port[/subject][?type-prefix=com.example]
-//!                          EventSourcingDB (HTTP)  feature `eventsourcingdb`
-//!   eventsourcingdb+tls://…  EventSourcingDB over HTTPS
+//!   http://host[:port][/path]    the API's base URL (`http.rs`)
+//!   https://…                    the same over TLS
+//!   memory://                    gone when the process ends (`memory.rs`)
 //!
-//! The scheme names the store, not the transport: two stores may well
-//! speak the same one.
+//! No store is known by name here, and none gets code of its own: what a
+//! store can do is what its API says it can, and what a store needs
+//! belongs in its gateway.
 //!
-//! `EventStore` is what the rest of the host knows of a store. Below it,
-//! each store is an `Adapter` in a file of its own, which names itself,
-//! its schemes and what it cannot do in its `Kind`; adding a store is
-//! adding that file and its line in `KINDS`. An adapter translates
-//! shapes – the component's query items, events and append condition
-//! into its client's, its errors back, a failed condition as
-//! `AppendError::Integrity` – and positions: every store's start at 1
-//! here, and `after` is exclusive.
-//!
-//! What DCB says of the edge cases is said here, once, not per adapter:
+//! What DCB says of the edge cases is said here, once, not per backend:
 //! a query without items matches nothing, so it is answered without
 //! asking the store; a condition without items fails on nothing, so it
-//! is dropped. An adapter is never handed either.
-//!
-//! Reads take `ReadOptions` – a cursor, a limit, a direction – passed
-//! down to the store. A store that cannot read backwards refuses that
-//! (`unsupported`); it is not emulated.
+//! is dropped. A backend is never handed either.
 //!
 //! Every call is bounded by a timeout. A store that went away does not
 //! always say so – a client may wait on a connection nobody will answer
@@ -45,177 +24,63 @@
 //! what came back and how long it took; a failure at `warn`.
 
 use std::future::Future;
-use std::pin::Pin;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
-
 use wasmtime::{Result, format_err};
 
-use crate::component::dcb::runtime::types::{AppendCondition, AppendError, Event, QueryItem, SequencedEvent};
+use crate::component::dcb::runtime::types::{AppendCondition, AppendError, Event, Position, QueryItem, SequencedEvent};
 
-/// Implements `Adapter` by the adapter's own async methods of the same
-/// names and shapes. The in-memory store, alone, needs none.
-#[cfg_attr(not(any(feature = "umadb", feature = "tephra", feature = "postgres", feature = "axonserver", feature = "eventsourcingdb")), allow(unused_macros))]
-macro_rules! adapter {
-    ($adapter:ty) => {
-        impl $crate::store::Adapter for $adapter {
-            fn head(&self) -> $crate::store::Answer<'_, Option<u64>> {
-                Box::pin(<$adapter>::head(self))
-            }
-
-            fn read(
-                &self,
-                query: $crate::store::Query,
-                options: $crate::store::ReadOptions,
-            ) -> $crate::store::Answer<'_, Vec<$crate::store::SequencedEvent>> {
-                Box::pin(<$adapter>::read(self, query, options))
-            }
-
-            fn append(
-                &self,
-                events: Vec<$crate::store::Event>,
-                condition: Option<$crate::store::AppendCondition>,
-            ) -> $crate::store::Answer<'_, u64, $crate::store::AppendError> {
-                Box::pin(<$adapter>::append(self, events, condition))
-            }
-
-            fn health(&self) -> $crate::store::Answer<'_, ()> {
-                Box::pin(<$adapter>::health(self))
-            }
-        }
-    };
-}
-
-#[cfg(any(feature = "axonserver", feature = "eventsourcingdb"))]
-mod address;
-#[cfg(feature = "axonserver")]
-mod axonserver;
-#[cfg(feature = "eventsourcingdb")]
-mod eventsourcingdb;
+mod http;
 mod memory;
-#[cfg(feature = "postgres")]
-mod postgres;
-#[cfg(feature = "tephra")]
-mod tephra;
-#[cfg(feature = "umadb")]
-mod umadb;
 
 #[cfg(test)]
 mod conformance;
 
-/// The stores this build connects to: the built-in one first, then the
-/// DCB stores alphabetically.
-static KINDS: &[Kind] = &[
-    memory::KIND,
-    #[cfg(feature = "axonserver")]
-    axonserver::KIND,
-    #[cfg(feature = "eventsourcingdb")]
-    eventsourcingdb::KIND,
-    #[cfg(feature = "postgres")]
-    postgres::KIND,
-    #[cfg(feature = "tephra")]
-    tephra::KIND,
-    #[cfg(feature = "umadb")]
-    umadb::KIND,
-];
-
-/// What a store's call comes back with, some time later.
-type Answer<'a, T, E = String> = Pin<Box<dyn Future<Output = std::result::Result<T, E>> + Send + 'a>>;
-
-/// One store, as its adapter names and reaches it.
-struct Kind {
-    /// What `/health` calls it, whatever scheme it was reached by.
-    name: &'static str,
-    /// What the error naming the stores calls it.
-    title: &'static str,
-    schemes: &'static [&'static str],
-    reads_backwards: bool,
-    /// Whether the events it reads carry their tags.
-    #[cfg_attr(not(test), allow(dead_code))]
-    reads_tags: bool,
-    connect: fn(Target<'_>) -> Answer<'_, Box<dyn Adapter>, wasmtime::Error>,
-}
-
-/// A store URL, split for an adapter to take what it needs of it. Which
-/// parts are read depends on the stores built in.
-#[allow(dead_code)]
-struct Target<'a> {
-    scheme: &'a str,
-    /// What follows the scheme's `://`.
-    address: &'a str,
-    url: &'a str,
-}
-
-/// What a read asks an adapter for.
-enum Query {
-    All,
-    /// Never none: a query without items is answered before it gets here.
-    Items(Vec<QueryItem>),
-}
-
-/// A store, as its adapter speaks to it. A condition, when there is
-/// one, has items.
-trait Adapter: Send + Sync {
-    /// The position of the last event; none when the store is empty.
-    fn head(&self) -> Answer<'_, Option<u64>>;
-    /// Oldest first, unless `options.backwards`.
-    fn read(&self, query: Query, options: ReadOptions) -> Answer<'_, Vec<SequencedEvent>>;
-    /// Atomically; the position of the last event appended.
-    fn append(&self, events: Vec<Event>, condition: Option<AppendCondition>) -> Answer<'_, u64, AppendError>;
-    fn health(&self) -> Answer<'_, ()>;
-}
-
-/// Where a read starts, which way it goes and how much it returns. The
-/// default reads every matching event, oldest first – what the
-/// component asks for.
-#[derive(Clone, Copy, Default)]
-pub struct ReadOptions {
-    /// Exclusive: forwards, the events after this position; backwards,
-    /// those before it.
-    pub after: Option<u64>,
-    pub limit: Option<u64>,
-    /// Newest first.
-    pub backwards: bool,
-}
-
-/// The schemes this build connects to, for the error that names none of them.
-fn schemes() -> String {
-    let known: Vec<String> = KINDS
-        .iter()
-        .map(|kind| format!("{}:// for {}", kind.schemes.join(":// or "), kind.title))
-        .collect();
-    format!("use {}", known.join(", "))
+enum Backend {
+    Memory(memory::Memory),
+    Http(http::Http),
 }
 
 pub struct EventStore {
-    adapter: Box<dyn Adapter>,
-    kind: &'static Kind,
+    backend: Backend,
     timeout: Duration,
 }
 
 impl EventStore {
-    pub async fn connect(url: &str, timeout: Duration) -> Result<Self> {
-        let Some((scheme, address)) = url.split_once("://") else {
-            return Err(format_err!("not a store URL: {url} – {}", schemes()));
+    /// The store at `url`, asked for with `token` when there is one. No
+    /// error names the whole URL: it may hold a password.
+    pub async fn connect(url: &str, token: Option<&str>, timeout: Duration) -> Result<Self> {
+        let backend = match url.split_once("://") {
+            Some(("memory", "")) if token.is_some() => return Err(format_err!("memory:// takes no token")),
+            Some(("memory", "")) => Backend::Memory(memory::Memory::default()),
+            Some(("http" | "https", _)) => {
+                let connecting = tokio::time::timeout(timeout, http::Http::connect(url, token));
+                Backend::Http(connecting.await.unwrap_or_else(|_| Err(format!("no answer within {timeout:?}"))).map_err(|e| {
+                    format_err!("connecting to the event store: {e}")
+                })?)
+            }
+            Some((scheme, _)) => {
+                return Err(format_err!(
+                    "no event store can be reached by {scheme}:// – give the http:// or https:// URL of a DCB HTTP API, \
+                     such as a gateway in front of the store, or memory:// to try a model out"
+                ));
+            }
+            None => return Err(format_err!("the event store is no URL – give the http:// or https:// one of a DCB HTTP API, or memory://")),
         };
-        let Some(kind) = KINDS.iter().find(|kind| kind.schemes.contains(&scheme)) else {
-            return Err(format_err!("no store this build connects to at {url} – {}", schemes()));
-        };
-        let adapter = tokio::time::timeout(timeout, (kind.connect)(Target { scheme, address, url }))
-            .await
-            .map_err(|_| format_err!("connecting to {url}: no answer within {timeout:?}"))??;
-        Ok(Self { adapter, kind, timeout })
+        Ok(Self { backend, timeout })
     }
 
-    /// The store's name, one per store whatever the scheme it was reached by.
-    pub fn kind(&self) -> &'static str {
-        self.kind.name
+    /// What the store calls itself.
+    pub fn name(&self) -> &str {
+        match &self.backend {
+            Backend::Memory(_) => "memory",
+            Backend::Http(http) => http.name(),
+        }
     }
 
-    /// Every `kind` this build knows.
-    pub fn kinds() -> Vec<&'static str> {
-        KINDS.iter().map(|kind| kind.name).collect()
+    pub fn in_memory(&self) -> bool {
+        matches!(self.backend, Backend::Memory(_))
     }
 
     async fn bounded<T, E>(&self, what: &str, call: impl Future<Output = std::result::Result<T, E>>, late: impl FnOnce(String) -> E) -> std::result::Result<T, E> {
@@ -225,9 +90,16 @@ impl EventStore {
         }
     }
 
-    pub async fn head(&self) -> std::result::Result<Option<u64>, String> {
+    /// The position of the last event; none when the store is empty.
+    pub async fn head(&self) -> std::result::Result<Option<Position>, String> {
+        let call = async {
+            match &self.backend {
+                Backend::Memory(memory) => memory.head(),
+                Backend::Http(http) => http.head().await,
+            }
+        };
         let started = Instant::now();
-        let result = self.bounded("head", self.adapter.head(), |m| m).await;
+        let result = self.bounded("head", call, |m| m).await;
         match &result {
             Ok(head) => tracing::debug!(target: "store", head, duration_ms = ms(started), "head"),
             Err(reason) => tracing::warn!(target: "store", error = %reason, duration_ms = ms(started), "head failed"),
@@ -235,44 +107,32 @@ impl EventStore {
         result
     }
 
-    /// Why this store cannot read with `options`; none when it can.
-    pub fn unsupported(&self, options: &ReadOptions) -> Option<String> {
-        (options.backwards && !self.kind.reads_backwards).then(|| format!("{} reads forwards only.", self.kind.title))
-    }
-
-    /// The events matching `query` – every event when there is none.
-    pub async fn read(&self, query: Option<Vec<QueryItem>>, options: ReadOptions) -> std::result::Result<Vec<SequencedEvent>, String> {
-        if let Some(reason) = self.unsupported(&options) {
-            return Err(reason);
-        }
-        let query_json = query.as_deref().map_or(Value::from("everything"), items_json);
+    /// Every event matching `query`, oldest first.
+    pub async fn read(&self, query: Vec<QueryItem>) -> std::result::Result<Vec<SequencedEvent>, String> {
         let call = async {
-            match query {
-                None => self.adapter.read(Query::All, options).await,
+            match &self.backend {
                 // No items match nothing.
-                Some(items) if items.is_empty() => Ok(Vec::new()),
-                Some(items) => self.adapter.read(Query::Items(items), options).await,
+                _ if query.is_empty() => Ok(Vec::new()),
+                Backend::Memory(memory) => memory.read(&query),
+                Backend::Http(http) => http.read(&query).await,
             }
         };
         let started = Instant::now();
         let result = self.bounded("read", call, |m| m).await;
-        let (after, limit, backwards) = (options.after, options.limit, options.backwards);
+        let query = items_json(&query);
         match &result {
             Ok(events) => tracing::debug!(
                 target: "store",
-                query = %query_json, after, limit, backwards,
-                events = events.len(), last = events.last().map(|e| e.position), duration_ms = ms(started),
+                %query, events = events.len(), last = events.last().map(|e| &e.position), duration_ms = ms(started),
                 "read"
             ),
-            Err(reason) => tracing::warn!(
-                target: "store",
-                query = %query_json, after, limit, backwards, error = %reason, duration_ms = ms(started),
-                "read failed"
-            ),
+            Err(reason) => tracing::warn!(target: "store", %query, error = %reason, duration_ms = ms(started), "read failed"),
         }
         result
     }
 
+    /// Appends atomically; the position of the last event appended.
+    ///
     /// A timed-out append may still have landed; the request reports a
     /// failed store, and a retry by the client is decided afresh – it
     /// sees the events if they did.
@@ -280,15 +140,21 @@ impl EventStore {
         &self,
         events: Vec<Event>,
         condition: Option<AppendCondition>,
-    ) -> std::result::Result<u64, AppendError> {
+    ) -> std::result::Result<Position, AppendError> {
         let events_json = Value::Array(events.iter().map(|e| json!({ "type": e.event_type, "tags": e.tags })).collect());
         let condition_json = condition.as_ref().map_or(Value::Null, |c| {
             json!({ "failIfEventsMatch": items_json(&c.fail_if_events_match), "after": c.after })
         });
         // No items fail on nothing.
         let condition = condition.filter(|c| !c.fail_if_events_match.is_empty());
+        let call = async {
+            match &self.backend {
+                Backend::Memory(memory) => memory.append(events, condition),
+                Backend::Http(http) => http.append(events, condition).await,
+            }
+        };
         let started = Instant::now();
-        let result = self.bounded("append", self.adapter.append(events, condition), AppendError::Other).await;
+        let result = self.bounded("append", call, AppendError::Other).await;
         let (events, condition) = (&events_json, &condition_json);
         match &result {
             Ok(position) => tracing::debug!(
@@ -300,17 +166,6 @@ impl EventStore {
             Err(AppendError::Other(reason)) => tracing::warn!(
                 target: "store", %events, %condition, error = %reason, duration_ms = ms(started), "append failed"
             ),
-        }
-        result
-    }
-
-    /// Whether the store answers; the reason when it does not.
-    pub async fn health(&self) -> std::result::Result<(), String> {
-        let started = Instant::now();
-        let result = self.bounded("health", self.adapter.health(), |m| m).await;
-        match &result {
-            Ok(()) => tracing::debug!(target: "store", duration_ms = ms(started), "health"),
-            Err(reason) => tracing::warn!(target: "store", error = %reason, duration_ms = ms(started), "health failed"),
         }
         result
     }

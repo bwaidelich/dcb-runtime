@@ -1,4 +1,4 @@
-package dcb:runtime@0.2.0;
+package dcb:runtime@0.3.0;
 
 /// The shapes both sides of the store port share – the DCB
 /// specification's, with payloads as JSON text: a model's events are
@@ -18,14 +18,18 @@ interface types {
     tags: list<string>,
   }
 
+  /// Where an event is in the store. Only the store knows what it says
+  /// and how two compare; anyone else hands it back as it came.
+  type position = string;
+
   record sequenced-event {
-    position: u64,
+    position: position,
     event: event,
   }
 
   record append-condition {
     fail-if-events-match: list<query-item>,
-    after: option<u64>,
+    after: option<position>,
   }
 
   variant append-error {
@@ -37,24 +41,25 @@ interface types {
 
 /// A DCB event store, implemented by the host.
 interface store {
-  use types.{query-item, event, sequenced-event, append-condition, append-error};
+  use types.{query-item, event, position, sequenced-event, append-condition, append-error};
 
   /// The position of the last event in the store; none when it is empty.
-  head: func() -> result<option<u64>, string>;
+  head: func() -> result<option<position>, string>;
+  /// Every matching event, in the order of the store.
   read: func(query: list<query-item>) -> result<list<sequenced-event>, string>;
   /// Appends atomically; the position of the last event appended.
-  append: func(events: list<event>, condition: option<append-condition>) -> result<u64, append-error>;
+  append: func(events: list<event>, condition: option<append-condition>) -> result<position, append-error>;
 }
 
 /// A DCB Model, deciding commands against the store.
 interface decider {
-  use types.{event};
+  use types.{event, position};
 
   record published {
     events: list<event>,
     /// The position of the last event appended; none when the command
     /// published nothing (every emission guarded out).
-    position: option<u64>,
+    position: option<position>,
   }
 
   record rejected {
@@ -83,7 +88,7 @@ interface decider {
     /// The projection's value, as JSON.
     value: string,
     /// The position of the last event folded; none when it folded none.
-    position: option<u64>,
+    position: option<position>,
   }
 
   variant projection-outcome {

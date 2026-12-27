@@ -8,13 +8,15 @@
 
 Design your model in the [DCB Playground](https://github.com/dcb-events/dcb-playground),
 export it, and serve it: every command becomes an HTTP endpoint with an
-OpenAPI contract, decided against PostgreSQL,
-[Axon Server](https://www.axoniq.io/server),
-[EventSourcingDB](https://www.eventsourcingdb.io),
-[Tephra](https://tephra.tqwewe.com) or [UmaDB](https://umadb.io).
+OpenAPI contract, decided against any event store that offers the
+[DCB HTTP API](https://github.com/dcb-events/dcb-http-api) – itself, or
+through a gateway, as there are for PostgreSQL, Axon Server,
+EventSourcingDB, Tephra and UmaDB.
 
 - **One binary, any model** – a generic WebAssembly component takes the
   model as data; no code generation, no glue code.
+- **Any DCB event store** – the runtime knows one protocol and no store
+  by name, so a new store needs no new runtime.
 - **Same semantics as the playground** – the component _is_ the
   playground's evaluator, so the runtime cannot disagree with it.
 - **Consistency built in** – DCB append conditions, automatic retries
@@ -49,7 +51,7 @@ docker run --rm -p 127.0.0.1:8080:8080 ghcr.io/bwaidelich/dcb-runtime \
 
 Then try commands in Swagger UI at http://127.0.0.1:8080/docs. The events
 are gone when the container stops; for a real store, see
-[Docker](#docker).
+[Event stores](#event-stores).
 
 ### With the binary
 
@@ -75,14 +77,6 @@ cargo build --release --manifest-path hosts/rust/Cargo.toml
 
 The binary lands in `hosts/rust/target/release/dcb-runtime-host`.
 
-The Tephra adapter needs `protoc` 35.1 exactly – on the `PATH`, or named
-by `PROTOC`. Without it, leave Tephra out:
-
-```bash
-cargo build --release --manifest-path hosts/rust/Cargo.toml \
-  --no-default-features --features umadb,postgres,axonserver,eventsourcingdb
-```
-
 </details>
 
 **2. Get a model.** Export one from the playground as a `.dcb.json` file,
@@ -93,13 +87,11 @@ share link, to `serve` instead of a file:
 curl -LO https://raw.githubusercontent.com/dcb-events/dcb-playground/main/fixtures/course-simple.dcb.json
 ```
 
-**3. Start an event store and serve the model** – pick one from
-[Event stores](#event-stores) below, e.g. PostgreSQL:
+**3. Serve the model** – with the events in memory for a first try, or
+over one of the [event stores](#event-stores) below:
 
 ```bash
-docker run --rm -d -p 5432:5432 -e POSTGRES_PASSWORD=pw postgres:17
-./dcb-runtime-host serve course-simple.dcb.json \
-  --store postgres://postgres:pw@localhost:5432/postgres --with-docs
+./dcb-runtime-host serve course-simple.dcb.json --store memory:// --with-docs
 ```
 
 The first start compiles the component to native code, which takes a few
@@ -117,12 +109,12 @@ curl -X POST http://127.0.0.1:8080/commands/DefineCourse \
 
 | Option            | Environment variable | Default                   |                                                       |
 | ----------------- | -------------------- | ------------------------- | ----------------------------------------------------- |
-| `--store`         | `DCB_STORE`          | `umadb://localhost:50051` | the event store, see below                            |
+| `--store`         | `DCB_STORE`          | – (required)              | the [event store](#event-stores)                      |
+| `--store-token`   | `DCB_STORE_TOKEN`    | none                      | the bearer token its API asks for; prefer the variable |
 | `--listen`        | `DCB_LISTEN`         | `127.0.0.1:8080`          | the address to listen on                              |
 | `--instances`     | `DCB_INSTANCES`      | number of CPUs            | commands decided at once, about 10 MB each            |
 | `--store-timeout` | `DCB_STORE_TIMEOUT`  | `10s`                     | how long a store call may take before it is a failure |
 | `--with-docs`     | `DCB_WITH_DOCS`      | off                       | serve Swagger UI at `/docs`                           |
-| `--with-read`     | `DCB_WITH_READ`      | off                       | serve [`POST /read`](#reading-events)                 |
 | `--with-projections` | `DCB_WITH_PROJECTIONS` | off                  | serve [`GET /projections/…`](#querying-projections)   |
 | `--wasm`          | `DCB_RUNTIME_WASM`   | built in                  | another runtime component to use                      |
 | `--log`           | `DCB_LOG`            | `info`                    | what is logged to stderr, see below                   |
@@ -177,157 +169,51 @@ Publish the port on `127.0.0.1` (`-p 127.0.0.1:8080:8080`), not on every
 interface as `-p 8080:8080` does – see [Not a public API](#not-a-public-api).
 
 `localhost` inside the container is the container, not your machine: a
-store running on your machine is at `host.docker.internal` (Docker
+gateway running on your machine is at `host.docker.internal` (Docker
 Desktop; on Linux add `--add-host=host.docker.internal:host-gateway`), or
-run both with Compose. `examples/docker-compose.yml` serves the
-course-simple fixture over PostgreSQL:
-
-```bash
-docker compose -f examples/docker-compose.yml up
-```
+run everything with Compose, as the [examples](#event-stores) do.
 
 ## Event stores
 
-The store is picked by the scheme of the `--store` URL. Every adapter is
-behind a Cargo feature of the same name, all enabled by default – except
-the in-memory one, always built in.
-
-### Without a DCB event store
-
-Nothing but the host, or a PostgreSQL you may well run already.
-
-#### In memory
+`--store` takes the base URL of a
+[DCB HTTP API](https://github.com/dcb-events/dcb-http-api), or `memory://`:
 
 ```bash
---store memory://
+--store http://localhost:8080      # or https://…, with a path if it has one
+--store memory://                  # in the host's memory, gone when it stops – never for real data
 ```
 
-Events kept in the host's memory, gone when it stops – to try a model out,
-nothing to start first. Never for real data. Always built in.
+A store may offer that API itself. For those that do not yet, a gateway
+does: a small server of its own, between the runtime and the store. Each
+example starts all three – the store, its gateway and the runtime, with
+Swagger UI at http://127.0.0.1:8080/docs:
 
-#### PostgreSQL
+| Store | Gateway | Example |
+| ----- | ------- | ------- |
+| [Axon Server](https://www.axoniq.io/server) | [dcb-http-api-axonserver](https://github.com/bwaidelich/dcb-http-api-axonserver) | `docker compose -f examples/axonserver.yml up` |
+| [EventSourcingDB](https://www.eventsourcingdb.io) | [dcb-http-api-eventsourcingdb](https://github.com/bwaidelich/dcb-http-api-eventsourcingdb) | `docker compose -f examples/eventsourcingdb.yml up` |
+| [PostgreSQL](https://www.postgresql.org) | [dcb-http-api-postgres](https://github.com/bwaidelich/dcb-http-api-postgres) | `docker compose -f examples/postgres.yml up` |
+| [Tephra](https://tephra.tqwewe.com) | [dcb-http-api-tephra](https://github.com/bwaidelich/dcb-http-api-tephra) | `docker compose -f examples/tephra.yml up` |
+| [UmaDB](https://umadb.io) | [dcb-http-api-umadb](https://github.com/bwaidelich/dcb-http-api-umadb) | `docker compose -f examples/umadb.yml up` |
 
-No DCB store of its own: the adapter keeps the events in a table
-`dcb_events`, created on connect when missing, and checks the append
-condition under an advisory lock, so appends happen one at a time.
+How to reach a store, and what is special about it, is the gateway's to
+say; its README does.
 
-```bash
---store postgres://user:pw@host:5432/db
-```
+- **It has to allow appends.** Gateways only read unless started with
+  `--allow-append` (`DCB_HTTP_ALLOW_APPEND=true`).
+- **Mind the port.** A gateway listens on 8080 by default, as the runtime
+  does. On one machine, move one of them with `--listen`.
+- **On start** the host asks the API what it is, and stops when it speaks
+  another version (this host: 0.1), only reads, or wants another token.
+- **The token never goes into the URL**, which ends up in logs:
+  `DCB_STORE_TOKEN` carries it. Without TLS it can be read on the way, so
+  keep the two on one machine or a private network, or use `https://`.
+- **To look at the events**, ask the gateway: its `POST /read` answers
+  any DCB query, a page at a time.
 
-<details>
-<summary><b>Example: PostgreSQL with Docker</b></summary>
-
-```bash
-docker run --rm -d -p 5432:5432 -e POSTGRES_PASSWORD=pw postgres:17
-dcb-runtime-host serve course-simple.dcb.json \
-  --store postgres://postgres:pw@localhost:5432/postgres --with-docs
-```
-
-</details>
-
-- A `search_path` in the URL puts the table elsewhere:
-  `?options=-csearch_path%3Dmy_schema`.
-- Plain connections only for now; `sslmode=require` is refused.
-
-### DCB event stores
-
-Stores that speak DCB themselves, in alphabetical order.
-
-#### Axon Server
-
-```bash
---store axonserver://[token@]host:8124[/context]    # axonserver+tls:// for TLS
-```
-
-<details>
-<summary><b>Example: Axon Server with Docker</b></summary>
-
-```bash
-docker run --rm -d -p 8124:8124 -e AXONIQ_AXONSERVER_STANDALONE_DCB=true axoniq/axonserver:latest
-dcb-runtime-host serve course-simple.dcb.json \
-  --store axonserver://localhost:8124 --with-docs
-```
-
-</details>
-
-- Needs a DCB context: the standalone server's
-  (`AXONIQ_AXONSERVER_STANDALONE_DCB=true`, as above), or one created
-  with DCB enabled. The URL's path names it – `default` when there is
-  none – and its user is the access token, when access control is on.
-- A tag `key:value` becomes Axon's tag of that key and value, as Axon
-  Framework writes them. The events Axon sources carry no tags, so
-  `/read` returns them with `tags: []`, and it reads forwards only.
-- Needs a licence beyond a 12-hour trial.
-- The client is generated from the vendored `hosts/rust/proto/axonserver/`
-  at build time, without `protoc`.
-
-#### EventSourcingDB
-
-```bash
---store eventsourcingdb://token@host:3000[/subject][?type-prefix=…]    # eventsourcingdb+tls:// for HTTPS
-```
-
-<details>
-<summary><b>Example: EventSourcingDB with Docker</b></summary>
-
-```bash
-docker run --rm -d -p 3000:3000 thenativeweb/eventsourcingdb:latest run \
-  --api-token secret --data-directory-temporary --http-enabled --https-enabled=false
-dcb-runtime-host serve course-simple.dcb.json \
-  --store eventsourcingdb://secret@localhost:3000 --with-docs
-```
-
-</details>
-
-- EventSourcingDB knows no tags and wants event types in reverse-domain
-  notation. The adapter writes each event under the type
-  `<prefix>.<EventName>` (prefix `dcb.runtime`, or the URL's
-  `type-prefix`), with data `{"payload": …, "tags": […]}`, to one subject
-  (the URL's path, `/` when there is none).
-- It reads, and checks the append condition, with EventQL over the
-  events of that subject and prefix, e.g.
-  `eventsourcingdb://secret@host:3000/courses?type-prefix=com.example.courses`.
-- Without a licence it stores up to 25,000 events.
-
-#### Tephra
-
-```bash
---store tephra://host:9000
-```
-
-<details>
-<summary><b>Example: Tephra with Docker</b></summary>
-
-```bash
-docker run --rm -d -p 9000:9000 git.tqwewe.com/tephra/tephra:latest
-dcb-runtime-host serve course-simple.dcb.json \
-  --store tephra://localhost:9000 --with-docs
-```
-
-</details>
-
-- The client generates its protocol code at build time and needs `protoc`
-  35.1 exactly (see [building from source](#quick-start)).
-
-#### UmaDB
-
-The default store.
-
-```bash
---store umadb://host:50051    # umadb+tls:// for TLS
-```
-
-<details>
-<summary><b>Example: UmaDB with Docker</b></summary>
-
-```bash
-docker run --rm -d -p 50051:50051 umadb/umadb:latest
-dcb-runtime-host serve course-simple.dcb.json \
-  --store umadb://localhost:50051 --with-docs
-```
-
-</details>
+Up to 0.6 the host spoke to these stores itself. The gateways read and
+write events the way it did, so events it stored can still be used –
+with the same subject and type prefix, for EventSourcingDB.
 
 ## The HTTP API
 
@@ -338,9 +224,8 @@ The server answers at `http://127.0.0.1:8080`:
 | `POST /commands/{Command}` | decide a command; the arguments as a JSON object                                                                                                                                       |
 | `GET /openapi.json`        | the contract, OpenAPI 3.1, generated from the model: arguments and published events typed by the model's own types, the refusals each command can give listed. Generate a client from it |
 | `GET /docs`                | Swagger UI over that contract (embedded; only with `--with-docs`)                                                                                                                         |
-| `POST /read`               | the events matching a DCB query, a page at a time (only with `--with-read`; [see below](#reading-events))                                                                                 |
 | `GET /projections/{Projection}` | a projection's value, read by its tags and arguments (only with `--with-projections`; [see below](#querying-projections))                                                        |
-| `GET /health`              | whether the event store is serving: `{status, store: {kind, head, durationMs}}` – which store, its last position (null when empty; a position, not a count) and how long asking it took; a 503 names the `store.kind` |
+| `GET /health`              | whether the event store is serving: `{status, store: {name, head, durationMs}}` – what the store calls itself, its last position (null when empty) and how long asking it took; a 503 names the `store.name` |
 
 Requests are validated against the contract before anything is decided.
 
@@ -354,38 +239,12 @@ Requests are validated against the contract before anything is decided.
 | 500    | the command could not be decided (defective model, throwing script) |
 | 503    | the event store failed                                              |
 
+A `position` is a string only the store can read: hand it back as it is,
+do not compare it or count with it.
+
 Failures are RFC 9457 problem details. Every call to the store is
 bounded (`--store-timeout`): a store that went away is a 503, not a
 request that waits forever.
-
-### Reading events
-
-`POST /read` takes a DCB query as its body – `{"items": [{"types": […],
-"tags": […]}]}`, items ORed, an item matching an event of one of its
-types (any, when left out) carrying all its tags; no body, or `{}`, reads
-every event – and pages with URL parameters:
-
-- `after` – exclusive: forwards, the events after this position;
-  backwards, those before it;
-- `limit` – the most events a page holds, 1 to 1000, default 100;
-- `backwards` – `true` for newest first.
-
-<details>
-<summary><b>Example: reading a course's events</b></summary>
-
-```bash
-curl -X POST 'http://127.0.0.1:8080/read?limit=2' \
-  -H 'content-type: application/json' -d '{"items":[{"tags":["CourseId:c1"]}]}'
-```
-
-</details>
-
-It answers `{"events": [{"position", "type", "data", "tags"}, …], "next"}`;
-`next` is the position to pass as `after` for the following page, `null`
-on a page short of the limit – a full last page is followed by an empty
-one. 400 for an invalid query or parameter, 501 when the store cannot
-read that way (Axon Server reads forwards only), 503 when it failed.
-It exposes every event in the store, so it is off unless asked for.
 
 ### Querying projections
 
@@ -408,13 +267,12 @@ curl 'http://127.0.0.1:8080/projections/CourseCapacity?courseId=c1'
 - It is folded from the store on every request – nothing kept, nothing
   cached (`Cache-Control: no-store`), so it reflects every command
   already answered, and costs a read of every event it folds.
-- A derived projection reads once per projection it derives from; those
-  reads are cut off at the store's head, taken first, so it is folded as
-  of one position.
+- A derived projection asks for the events of every projection it derives
+  from in one read, so it is folded as of one position.
 
 400 for a missing, unknown, repeated or mistyped parameter, 404 for no
 such projection, 500 when it cannot be folded (a script threw, or holds
-a value that is no JSON), 503 when the store failed. Like `/read`, it
+a value that is no JSON), 503 when the store failed. It
 exposes what the events hold, so it is off unless asked for.
 
 ## How it works
@@ -467,48 +325,39 @@ landing between two reads of a chained boundary is not lost. And it
 validates every scenario's arguments, and every response, against the
 model's generated contract.
 
-`cargo test` in `hosts/rust` holds every event store to the same
-suite (`src/store/conformance.rs`), through the interface the host
-uses: queries by type and tag, items ORed, paging and direction,
-append conditions, positions. It runs against the in-memory store
-always, and against a real store when an environment variable names
-one; CI starts each in a container:
+`cargo test` in `hosts/rust` holds the in-memory store and the client of
+the DCB HTTP API to one suite (`src/store/conformance.rs`), through the
+interface the host uses. For the client it needs a server, named by
+`DCB_TEST_STORE` (and `DCB_TEST_STORE_TOKEN`); CI starts the memory server
+of [dcb-http-api](https://github.com/dcb-events/dcb-http-api/tree/main/conformance#memory-server):
 
 ```bash
-DCB_TEST_POSTGRES=postgres://postgres:secret@localhost:5432/postgres \
-  cargo test --manifest-path hosts/rust/Cargo.toml store::conformance
+npm --prefix ../dcb-http-api/conformance run memory-server -- --port 8090 &
+DCB_TEST_STORE=http://127.0.0.1:8090 cargo test --manifest-path hosts/rust/Cargo.toml
 ```
 
-The variables are `DCB_TEST_AXONSERVER`, `DCB_TEST_EVENTSOURCINGDB`,
-`DCB_TEST_POSTGRES`, `DCB_TEST_TEPHRA` and `DCB_TEST_UMADB`.
-
 <details>
-<summary><b>Smoke tests against real stores</b></summary>
+<summary><b>Smoke tests</b></summary>
 
-Needs Docker, jq and a Rust toolchain. Each run starts a throwaway store
-container and the HTTP server, and checks every status, paging through
-`/read`, and 40 requests racing for one seat:
+Need curl and jq, the examples Docker. Each run starts the HTTP server and
+checks every status, projections, and 40 requests racing for one seat –
+the examples also what happens when the store or the gateway goes away:
 
 ```bash
 cargo build --release --manifest-path hosts/rust/Cargo.toml
-scripts/smoke.sh postgres
-scripts/smoke.sh axonserver
-scripts/smoke.sh eventsourcingdb
-scripts/smoke.sh tephra
-scripts/smoke.sh umadb
 scripts/smoke.sh memory
+DCB_STORE=http://127.0.0.1:8090 scripts/smoke.sh http      # an empty store
+scripts/smoke.sh compose postgres                          # examples/postgres.yml
 ```
 
-`scripts/smoke.sh compose` runs the same checks against
-`examples/docker-compose.yml`, with the image `DCB_IMAGE` names
-(the published one by default).
+`compose` runs the image `DCB_IMAGE` names, the published one by default.
 
 </details>
 
 ### Release
 
 CI (`.github/workflows/ci.yml`) runs the conformance tests, builds the
-host and runs its tests against every event store on every push to
+host and runs its tests on every push to
 `main` and every pull request. A tag `vX.Y.Z` –
 matching `version` in `hosts/rust/Cargo.toml` – builds the hosts and
 publishes them as a GitHub release (`.github/workflows/release.yml`), and
@@ -531,16 +380,10 @@ make release              # or: make release VERSION=0.3.0
 - `scripts/build.mjs` – concatenates the sources into one module,
   `jco componentize`s it, and transpiles it for Node.
 - `hosts/node/` – the Node host's in-memory store.
-- `hosts/rust/` – the HTTP host (axum, wasmtime). `src/store/` holds
-  one adapter per event store, a file each, picked by the store URL's
-  scheme and each behind a Cargo feature (`umadb`, `tephra`, `postgres`,
-  `axonserver`, `eventsourcingdb`; all by default). `src/store/mod.rs`
-  is what the host knows of a store: the timeout, the log, and DCB's
-  edge cases, said once for every adapter.
-  Another DCB store is another file under its own scheme – `head`,
-  `read`, `append`, its failed-condition error mapped to `Integrity`,
-  and its `Kind` – and its line in `KINDS`; the conformance suite then
-  holds it to what the others do. The host embeds
+- `hosts/rust/` – the HTTP host (axum, wasmtime). `src/store/` is what it
+  knows of an event store: the client of the DCB HTTP API (`http.rs`), the
+  one in memory (`memory.rs`), and around both the timeout, the log and
+  DCB's edge cases (`mod.rs`). The host embeds
   `build/dcb-runtime.wasm`, so `npm run build` comes first. Compiling the
   component to native code takes seconds, so the host keeps the result in
   the user's cache directory (`dcb-runtime/<hash>.cwasm`; beside the file,
@@ -548,8 +391,8 @@ make release              # or: make release VERSION=0.3.0
   fraction of a second.
   `assets/swagger-ui/` is swagger-ui-dist 5.32.15, unmodified.
 - `Dockerfile` – the image, from the release's prebuilt Linux hosts in
-  `dist/amd64/` and `dist/arm64/`; `examples/docker-compose.yml` – the
-  runtime over PostgreSQL.
+  `dist/amd64/` and `dist/arm64/`; `examples/` – one Compose file per
+  event store: the store, its gateway and the runtime.
 - `playground/` – the playground, as a pinned submodule.
 
 ## Status

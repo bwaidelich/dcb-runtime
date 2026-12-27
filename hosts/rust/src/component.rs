@@ -1,5 +1,5 @@
-//! The runtime component, its `store` import implemented over whichever
-//! event store the host connected to (`store.rs`), and a pool of
+//! The runtime component, its `store` import implemented over the event
+//! store the host connected to (`store/`), and a pool of
 //! instances with the model loaded.
 //!
 //! An instance decides one command at a time, so concurrent requests
@@ -28,9 +28,9 @@ wasmtime::component::bindgen!({
 
 pub use dcb::runtime::types::Event;
 pub use exports::dcb::runtime::decider::{Outcome, ProjectionOutcome};
-use dcb::runtime::types::{AppendCondition, AppendError, QueryItem, SequencedEvent};
+use dcb::runtime::types::{AppendCondition, AppendError, Position, QueryItem, SequencedEvent};
 
-use crate::store::{EventStore, ReadOptions};
+use crate::store::EventStore;
 
 pub struct Host {
     store: Arc<EventStore>,
@@ -39,19 +39,19 @@ pub struct Host {
 impl dcb::runtime::types::Host for Host {}
 
 impl dcb::runtime::store::Host for Host {
-    async fn head(&mut self) -> Result<std::result::Result<Option<u64>, String>> {
+    async fn head(&mut self) -> Result<std::result::Result<Option<Position>, String>> {
         Ok(self.store.head().await)
     }
 
     async fn read(&mut self, query: Vec<QueryItem>) -> Result<std::result::Result<Vec<SequencedEvent>, String>> {
-        Ok(self.store.read(Some(query), ReadOptions::default()).await)
+        Ok(self.store.read(query).await)
     }
 
     async fn append(
         &mut self,
         events: Vec<Event>,
         condition: Option<AppendCondition>,
-    ) -> Result<std::result::Result<u64, AppendError>> {
+    ) -> Result<std::result::Result<Position, AppendError>> {
         Ok(self.store.append(events, condition).await)
     }
 }

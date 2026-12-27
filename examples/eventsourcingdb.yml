@@ -1,0 +1,46 @@
+# The runtime over EventSourcingDB, serving the playground's course-simple
+# fixture – Swagger UI at http://127.0.0.1:8080/docs, with /projections
+# served.
+#
+#   docker compose -f examples/eventsourcingdb.yml up
+#
+# The runtime speaks to the gateway, the gateway to the store. Only the
+# runtime's port is published, and on 127.0.0.1 only: neither API is a
+# public one.
+#
+# Without a licence EventSourcingDB stores up to 25,000 events.
+#
+# The events are gone with the store's container.
+
+services:
+  runtime:
+    image: ghcr.io/bwaidelich/dcb-runtime:latest
+    environment:
+      DCB_MODEL: https://raw.githubusercontent.com/dcb-events/dcb-playground/main/fixtures/course-simple.dcb.json
+      DCB_STORE: http://gateway:8080
+      DCB_WITH_DOCS: "true"
+      DCB_WITH_PROJECTIONS: "true"
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - cache:/cache
+    depends_on: [gateway]
+    # Until the gateway answers.
+    restart: on-failure
+
+  gateway:
+    image: ghcr.io/bwaidelich/dcb-http-api-eventsourcingdb:latest
+    environment:
+      DCB_HTTP_ALLOW_APPEND: "true"
+      DCB_HTTP_EVENTSOURCINGDB_URL: http://store:3000
+      DCB_HTTP_EVENTSOURCINGDB_TOKEN: secret
+    depends_on: [store]
+    # Until the store answers.
+    restart: on-failure
+
+  store:
+    image: thenativeweb/eventsourcingdb:latest
+    command: run --api-token secret --data-directory-temporary --http-enabled --https-enabled=false
+
+volumes:
+  cache:
